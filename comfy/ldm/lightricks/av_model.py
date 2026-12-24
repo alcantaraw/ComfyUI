@@ -1,5 +1,6 @@
 from typing import Tuple
 from contextlib import nullcontext
+import os
 import torch
 import torch.nn as nn
 from comfy.ldm.lightricks.model import (
@@ -11,7 +12,6 @@ from comfy.ldm.lightricks.model import (
     PixArtAlphaTextProjection,
     NormSingleLinearTextProjection,
     LTXVModel,
-    apply_cross_attention_adaln,
     compute_prompt_timestep,
 )
 from comfy.ldm.lightricks.symmetric_patchifier import AudioPatchifier
@@ -20,6 +20,9 @@ import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.quant_ops
+
+def _ltx25_p2p_split_active():
+    return os.environ.get("LTX25_P2P_SPLIT") == "1" and torch.cuda.device_count() >= 2
 
 class CompressedTimestep:
     """Store video timestep embeddings in compressed form using per-frame indexing."""
@@ -82,6 +85,17 @@ class CompressedTimestep:
             .reshape(batch_size, -1, frame_val.shape[-1])
             for frame_val in frame_ada
         )
+
+    def compute_raw(self, scale_shift_table: torch.Tensor, batch_size: int, indices: slice = slice(None, None)):
+        """Compute ada values without expanding spatially when broadcastable in 4D."""
+        if self.patches_per_frame == 1:
+            return self.expand_for_computation(scale_shift_table, batch_size, indices)
+        num_ada_params = scale_shift_table.shape[0]
+        frame_reshaped = self.data.reshape(batch_size, self.num_frames, num_ada_params, -1)[:, :, indices, :]
+        table_values = scale_shift_table[indices].unsqueeze(0).unsqueeze(0).to(
+            device=self.data.device, dtype=self.data.dtype
+        )
+        return tuple(frame_val.unsqueeze(2) for frame_val in (table_values + frame_reshaped).unbind(dim=2))
 
 class BasicAVTransformerBlock(nn.Module):
     def __init__(
@@ -239,20 +253,77 @@ class BasicAVTransformerBlock(nn.Module):
 
         return (*scale_shift_ada_values, *gate_ada_values)
 
+    def _get_raw_ada_values(
+        self, scale_shift_table: torch.Tensor, batch_size: int, timestep: torch.Tensor, indices: slice = slice(None, None)
+    ):
+        if isinstance(timestep, CompressedTimestep):
+            return timestep.compute_raw(scale_shift_table, batch_size, indices)
+        return self.get_ada_values(scale_shift_table, batch_size, timestep, indices)
+
+    @staticmethod
+    def _rms_adaln_raw(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+        if scale.ndim == 4 and x.ndim == 3 and x.shape[1] % scale.shape[1] == 0:
+            b, f, _, d = scale.shape
+            if comfy.model_management.in_training:
+                p = x.shape[1] // f
+                s = scale.expand(b, f, p, d).reshape(b, -1, d)
+                sh = shift.expand(b, f, p, d).reshape(b, -1, d)
+                return comfy.ldm.common_dit.rms_norm(x) * (1 + s) + sh
+            if x.is_contiguous():
+                return comfy.quant_ops.ck.rms_adaln(x.view(b, f, -1, x.shape[-1]), scale, shift).view_as(x)
+            p = x.shape[1] // f
+            return comfy.quant_ops.ck.rms_adaln(
+                x, scale.expand(b, f, p, d).reshape(b, -1, d), shift.expand(b, f, p, d).reshape(b, -1, d)
+            )
+        if comfy.model_management.in_training:
+            return comfy.ldm.common_dit.rms_norm(x) * (1 + scale) + shift
+        return comfy.quant_ops.ck.rms_adaln(x, scale, shift)
+
+    @staticmethod
+    def _apply_gate_mul_(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if gate.ndim == 4 and out.ndim == 3 and out.shape[1] % gate.shape[1] == 0:
+            if not comfy.model_management.in_training and out.is_contiguous():
+                out.view(out.shape[0], gate.shape[1], -1, out.shape[-1]).mul_(gate)
+                return out
+            b, f, _, d = gate.shape
+            gate = gate.expand(b, f, out.shape[1] // f, d).reshape(b, -1, d)
+        return out.mul_(gate) if not comfy.model_management.in_training else out * gate
+
+    @staticmethod
+    def _addcmul_gate_(x: torch.Tensor, out: torch.Tensor, gate: torch.Tensor) -> None:
+        if gate.ndim == 4 and x.ndim == 3 and x.shape[1] % gate.shape[1] == 0:
+            if x.is_contiguous() and out.is_contiguous():
+                f = gate.shape[1]
+                x.view(x.shape[0], f, -1, x.shape[-1]).addcmul_(out.view(out.shape[0], f, -1, out.shape[-1]), gate)
+                return
+            b, f, _, d = gate.shape
+            gate = gate.expand(b, f, x.shape[1] // f, d).reshape(b, -1, d)
+        x.addcmul_(out, gate)
+
     def _apply_text_cross_attention(
         self, x, context, attn, scale_shift_table, prompt_scale_shift_table,
         timestep, prompt_timestep, attention_mask, transformer_options,
     ):
         """Apply text cross-attention, with optional ADaLN modulation."""
         if self.cross_attention_adaln:
-            shift_q, scale_q, gate = self.get_ada_values(
+            shift_q, scale_q, gate = self._get_raw_ada_values(
                 scale_shift_table, x.shape[0], timestep, slice(6, 9)
             )
-            return apply_cross_attention_adaln(
-                x, context, attn, shift_q, scale_q, gate,
-                prompt_scale_shift_table, prompt_timestep,
-                attention_mask, transformer_options,
-            )
+            batch_size = x.shape[0]
+            attn_input = self._rms_adaln_raw(x, scale_q, shift_q)
+            del shift_q, scale_q
+            shift_kv, scale_kv = (
+                prompt_scale_shift_table[None, None].to(device=x.device, dtype=x.dtype)
+                + prompt_timestep.reshape(batch_size, timestep.shape[1] if prompt_timestep is None else prompt_timestep.shape[1], 2, -1)
+            ).unbind(dim=2)
+            if comfy.model_management.in_training:
+                encoder_hidden_states = context * (1 + scale_kv) + shift_kv
+            else:
+                encoder_hidden_states = scale_kv.add_(1).mul(context).add_(shift_kv)
+            del shift_kv, scale_kv
+            out = attn(attn_input, context=encoder_hidden_states, mask=attention_mask, transformer_options=transformer_options)
+            del attn_input, encoder_hidden_states
+            return self._apply_gate_mul_(out, gate)
         return attn(
             comfy.ldm.common_dit.rms_norm(x), context=context,
             mask=attention_mask, transformer_options=transformer_options,
@@ -275,17 +346,14 @@ class BasicAVTransformerBlock(nn.Module):
         # video
         if run_vx:
             # video self-attention
-            vshift_msa, vscale_msa = (self.get_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(0, 2)))
-            if comfy.model_management.in_training:
-                norm_vx = comfy.ldm.common_dit.rms_norm(vx) * (1 + vscale_msa) + vshift_msa
-            else:
-                norm_vx = comfy.quant_ops.ck.rms_adaln(vx, vscale_msa, vshift_msa)
+            vshift_msa, vscale_msa = self._get_raw_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(0, 2))
+            norm_vx = self._rms_adaln_raw(vx, vscale_msa, vshift_msa)
             del vshift_msa, vscale_msa
             attn1_out = self.attn1(norm_vx, pe=v_pe, mask=self_attention_mask, transformer_options=transformer_options)
             del norm_vx
             # video cross-attention
-            vgate_msa = self.get_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(2, 3))[0]
-            vx.addcmul_(attn1_out, vgate_msa)
+            vgate_msa = self._get_raw_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(2, 3))[0]
+            self._addcmul_gate_(vx, attn1_out, vgate_msa)
             del vgate_msa, attn1_out
             vx.add_(self._apply_text_cross_attention(
                 vx, v_context, self.attn2, self.scale_shift_table,
@@ -296,8 +364,11 @@ class BasicAVTransformerBlock(nn.Module):
         # audio
         if run_ax:
             # audio self-attention
-            ashift_msa, ascale_msa = (self.get_ada_values(self.audio_scale_shift_table, ax.shape[0], a_timestep, slice(0, 2)))
-            norm_ax = comfy.ldm.common_dit.rms_norm(ax) * (1 + ascale_msa) + ashift_msa
+            ashift_msa, ascale_msa = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0], a_timestep, slice(0, 2))
+            if comfy.model_management.in_training:
+                norm_ax = comfy.ldm.common_dit.rms_norm(ax) * (1 + ascale_msa) + ashift_msa
+            else:
+                norm_ax = comfy.quant_ops.ck.rms_adaln(ax, ascale_msa, ashift_msa)
             del ashift_msa, ascale_msa
             attn1_out = self.audio_attn1(norm_ax, pe=a_pe, transformer_options=transformer_options)
             del norm_ax
@@ -318,36 +389,34 @@ class BasicAVTransformerBlock(nn.Module):
             # audio to video cross attention
             if run_a2v:
                 scale_ca_audio_hidden_states_a2v, shift_ca_audio_hidden_states_a2v = self.get_ada_values(
-                    self.scale_shift_table_a2v_ca_audio[:4, :], ax.shape[0], a_cross_scale_shift_timestep)[:2]
-                scale_ca_video_hidden_states_a2v_v, shift_ca_video_hidden_states_a2v_v = self.get_ada_values(
-                    self.scale_shift_table_a2v_ca_video[:4, :], vx.shape[0], v_cross_scale_shift_timestep)[:2]
+                    self.scale_shift_table_a2v_ca_audio[:4, :], ax.shape[0], a_cross_scale_shift_timestep, slice(0, 2)
+                )
+                scale_ca_video_hidden_states_a2v_v, shift_ca_video_hidden_states_a2v_v = self._get_raw_ada_values(
+                    self.scale_shift_table_a2v_ca_video[:4, :], vx.shape[0], v_cross_scale_shift_timestep, slice(0, 2)
+                )
 
-                if comfy.model_management.in_training:
-                    vx_scaled = comfy.ldm.common_dit.rms_norm(vx) * (1 + scale_ca_video_hidden_states_a2v_v) + shift_ca_video_hidden_states_a2v_v
-                else:
-                    vx_scaled = comfy.quant_ops.ck.rms_adaln(vx, scale_ca_video_hidden_states_a2v_v, shift_ca_video_hidden_states_a2v_v)
+                vx_scaled = self._rms_adaln_raw(vx, scale_ca_video_hidden_states_a2v_v, shift_ca_video_hidden_states_a2v_v)
                 ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_a2v) + shift_ca_audio_hidden_states_a2v
                 del scale_ca_video_hidden_states_a2v_v, shift_ca_video_hidden_states_a2v_v, scale_ca_audio_hidden_states_a2v, shift_ca_audio_hidden_states_a2v
 
                 a2v_out = self.audio_to_video_attn(vx_scaled, context=ax_scaled, pe=v_cross_pe, k_pe=a_cross_pe, transformer_options=transformer_options)
                 del vx_scaled, ax_scaled
 
-                gate_out_a2v = self.get_ada_values(self.scale_shift_table_a2v_ca_video[4:, :], vx.shape[0], v_cross_gate_timestep)[0]
-                vx.addcmul_(a2v_out, gate_out_a2v)
+                gate_out_a2v = self._get_raw_ada_values(self.scale_shift_table_a2v_ca_video[4:, :], vx.shape[0], v_cross_gate_timestep)[0]
+                self._addcmul_gate_(vx, a2v_out, gate_out_a2v)
                 del gate_out_a2v, a2v_out
 
             # video to audio cross attention
             if run_v2a:
                 scale_ca_audio_hidden_states_v2a, shift_ca_audio_hidden_states_v2a = self.get_ada_values(
-                    self.scale_shift_table_a2v_ca_audio[:4, :], ax.shape[0], a_cross_scale_shift_timestep)[2:4]
-                scale_ca_video_hidden_states_v2a, shift_ca_video_hidden_states_v2a = self.get_ada_values(
-                    self.scale_shift_table_a2v_ca_video[:4, :], vx.shape[0], v_cross_scale_shift_timestep)[2:4]
+                    self.scale_shift_table_a2v_ca_audio[:4, :], ax.shape[0], a_cross_scale_shift_timestep, slice(2, 4)
+                )
+                scale_ca_video_hidden_states_v2a, shift_ca_video_hidden_states_v2a = self._get_raw_ada_values(
+                    self.scale_shift_table_a2v_ca_video[:4, :], vx.shape[0], v_cross_scale_shift_timestep, slice(2, 4)
+                )
 
                 ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_v2a) + shift_ca_audio_hidden_states_v2a
-                if comfy.model_management.in_training:
-                    vx_scaled = comfy.ldm.common_dit.rms_norm(vx) * (1 + scale_ca_video_hidden_states_v2a) + shift_ca_video_hidden_states_v2a
-                else:
-                    vx_scaled = comfy.quant_ops.ck.rms_adaln(vx, scale_ca_video_hidden_states_v2a, shift_ca_video_hidden_states_v2a)
+                vx_scaled = self._rms_adaln_raw(vx, scale_ca_video_hidden_states_v2a, shift_ca_video_hidden_states_v2a)
                 del scale_ca_video_hidden_states_v2a, shift_ca_video_hidden_states_v2a, scale_ca_audio_hidden_states_v2a, shift_ca_audio_hidden_states_v2a
 
                 v2a_out = self.video_to_audio_attn(ax_scaled, context=vx_scaled, pe=a_cross_pe, k_pe=v_cross_pe, transformer_options=transformer_options)
@@ -360,24 +429,24 @@ class BasicAVTransformerBlock(nn.Module):
 
         # video feedforward
         if run_vx:
-            vshift_mlp, vscale_mlp = self.get_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(3, 5))
-            if comfy.model_management.in_training:
-                vx_scaled = comfy.ldm.common_dit.rms_norm(vx) * (1 + vscale_mlp) + vshift_mlp
-            else:
-                vx_scaled = comfy.quant_ops.ck.rms_adaln(vx, vscale_mlp, vshift_mlp)
+            vshift_mlp, vscale_mlp = self._get_raw_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(3, 5))
+            vx_scaled = self._rms_adaln_raw(vx, vscale_mlp, vshift_mlp)
             del vshift_mlp, vscale_mlp
 
             ff_out = self.ff(vx_scaled)
             del vx_scaled
 
-            vgate_mlp = self.get_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(5, 6))[0]
-            vx.addcmul_(ff_out, vgate_mlp)
+            vgate_mlp = self._get_raw_ada_values(self.scale_shift_table, vx.shape[0], v_timestep, slice(5, 6))[0]
+            self._addcmul_gate_(vx, ff_out, vgate_mlp)
             del vgate_mlp, ff_out
 
         # audio feedforward
         if run_ax:
             ashift_mlp, ascale_mlp = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0], a_timestep, slice(3, 5))
-            ax_scaled = comfy.ldm.common_dit.rms_norm(ax) * (1 + ascale_mlp) + ashift_mlp
+            if comfy.model_management.in_training:
+                ax_scaled = comfy.ldm.common_dit.rms_norm(ax) * (1 + ascale_mlp) + ashift_mlp
+            else:
+                ax_scaled = comfy.quant_ops.ck.rms_adaln(ax, ascale_mlp, ashift_mlp)
             del ashift_mlp, ascale_mlp
 
             ff_out = self.audio_ff(ax_scaled)
@@ -689,6 +758,7 @@ class LTXAVModel(LTXVModel):
         audio_length = kwargs.get("audio_length", 0)
         # Separate audio and video latents
         vx, ax = self.separate_audio_and_video_latents(x, audio_length)
+        orig_audio_shape = list(ax.shape)
 
         has_spatial_mask = False
         if denoise_mask is not None:
@@ -703,6 +773,11 @@ class LTXAVModel(LTXVModel):
             vx, keyframe_idxs, denoise_mask, **kwargs
         )
         additional_args["has_spatial_mask"] = has_spatial_mask
+        additional_args["orig_audio_shape"] = orig_audio_shape
+
+        if not kwargs.get("run_ax", True) and not kwargs.get("a2v_cross_attn", True):
+            ax = vx.new_empty((vx.shape[0], 0, self.audio_inner_dim))
+            return [vx, ax], [v_pixel_coords, None], additional_args
 
         ax, a_latent_coords = self.a_patchifier.patchify(ax)
 
@@ -773,6 +848,12 @@ class LTXAVModel(LTXVModel):
             self.prompt_adaln_single, timestep_scaled, batch_size, hidden_dtype
         )
 
+        if not kwargs.get("run_ax", True) and not kwargs.get("a2v_cross_attn", True):
+            return [v_timestep, None, [None, None, None, None], v_prompt_timestep, None], [
+                v_embedded_timestep,
+                None,
+            ], None
+
         # Prepare audio timestep
         a_timestep = kwargs.get("a_timestep")
         ref_audio_seq_len = kwargs.get("ref_audio_seq_len", 0)
@@ -786,7 +867,7 @@ class LTXAVModel(LTXVModel):
         if a_timestep is not None:
             a_timestep_scaled = a_timestep * self.timestep_scale_multiplier
             a_timestep_flat = a_timestep_scaled.flatten()
-            timestep_flat = timestep_scaled.flatten()
+            v_ca_ts_flat = ts_input.flatten() if per_frame_path else timestep_scaled.flatten()
             av_ca_factor = self.av_ca_timestep_scale_multiplier / self.timestep_scale_multiplier
 
             # Cross-attention timesteps - compress these too
@@ -797,13 +878,13 @@ class LTXAVModel(LTXVModel):
                 hidden_dtype=hidden_dtype,
             )
             av_ca_video_scale_shift_timestep, _ = self.av_ca_video_scale_shift_adaln_single(
-                timestep_flat,
+                v_ca_ts_flat,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
             )
             av_ca_a2v_gate_noise_timestep, _ = self.av_ca_a2v_gate_adaln_single(
-                a_timestep_scaled.max().expand_as(timestep_flat) * av_ca_factor,
+                a_timestep_scaled.max().expand_as(v_ca_ts_flat) * av_ca_factor,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
@@ -819,8 +900,8 @@ class LTXAVModel(LTXVModel):
             # v_patches_per_frame is None for spatial masks, set for temporal masks or no mask
             cross_av_timestep_ss = [
                 av_ca_audio_scale_shift_timestep.view(batch_size, -1, av_ca_audio_scale_shift_timestep.shape[-1]),
-                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
-                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
+                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),
+                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),
                 av_ca_v2a_gate_noise_timestep.view(batch_size, -1, av_ca_v2a_gate_noise_timestep.shape[-1]),
             ]
 
@@ -859,6 +940,12 @@ class LTXAVModel(LTXVModel):
 
         if self.caption_proj_before_connector and self.diffusion_graphs:
             context = context.clone()
+        if ax.numel() == 0:
+            v_context = context[..., :v_context_dim]
+            v_context, attention_mask = super()._prepare_context(
+                v_context, batch_size, vx, attention_mask
+            )
+            return [v_context, None], attention_mask
         v_context, a_context = torch.split(
             context, [v_context_dim, a_context_dim], len(context.shape) - 1
         )
@@ -877,6 +964,8 @@ class LTXAVModel(LTXVModel):
         v_pe = super()._prepare_positional_embeddings(v_pixel_coords, frame_rate, x_dtype)
 
         a_latent_coords = pixel_coords[1]
+        if a_latent_coords is None:
+            return [(v_pe, None), (None, None)]
         a_pe = self._precompute_freqs_cis(
             a_latent_coords,
             dim=self.audio_inner_dim,
@@ -940,15 +1029,68 @@ class LTXAVModel(LTXVModel):
 
         # Blocks whose self-attention should be perturbed to a value-passthrough (STG).
         stg_self_attn_blocks = transformer_options.get("stg_self_attn_blocks", ())
-        enable_graph = self.diffusion_graphs and not blocks_replace and not transformer_options.get("patches") and "optimized_attention_override" not in transformer_options
+        enable_graph = self.diffusion_graphs and not _ltx25_p2p_split_active() and not blocks_replace and not transformer_options.get("patches") and "optimized_attention_override" not in transformer_options
+
+        def _move_to_dev(obj, dev):
+            if obj is None:
+                return None
+            if isinstance(obj, torch.Tensor):
+                return obj if obj.device == dev else obj.to(dev)
+            if isinstance(obj, CompressedTimestep):
+                import copy as _cp_p2p
+                _c = _cp_p2p.copy(obj)
+                _c.data = _move_to_dev(obj.data, dev)
+                return _c
+            if isinstance(obj, tuple):
+                return tuple(_move_to_dev(x, dev) for x in obj)
+            if isinstance(obj, list):
+                return [_move_to_dev(x, dev) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _move_to_dev(v, dev) for k, v in obj.items()}
+            return obj
+
+        _orig_dev = vx.device
 
         # Record each block independently across mixed-precision boundaries.
         for i, block in enumerate(self.transformer_blocks):
+            _first_p = next(block.parameters(), None)
+            _block_dev = (
+                _first_p.device
+                if (_first_p is not None and not _first_p.is_meta
+                    and _first_p.device.type == "cuda")
+                else _orig_dev
+            )
+            _block_graph = enable_graph and (_block_dev == _orig_dev)
             block_transformer_options = transformer_options
             if i in stg_self_attn_blocks:
                 block_transformer_options = {**transformer_options, "stg_skip_self_attn": True}
             def core():
-                nonlocal vx, ax
+                nonlocal vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_pe, a_pe
+                nonlocal av_cross_video_freq_cis, av_cross_audio_freq_cis
+                nonlocal av_ca_video_scale_shift_timestep, av_ca_audio_scale_shift_timestep
+                nonlocal av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep
+                nonlocal self_attention_mask, v_prompt_timestep, a_prompt_timestep
+                if _block_dev != vx.device:
+                    vx = _move_to_dev(vx, _block_dev)
+                    ax = _move_to_dev(ax, _block_dev)
+                    v_context = _move_to_dev(v_context, _block_dev)
+                    a_context = _move_to_dev(a_context, _block_dev)
+                    attention_mask = _move_to_dev(attention_mask, _block_dev)
+                    v_timestep = _move_to_dev(v_timestep, _block_dev)
+                    a_timestep = _move_to_dev(a_timestep, _block_dev)
+                    v_pe = _move_to_dev(v_pe, _block_dev)
+                    a_pe = _move_to_dev(a_pe, _block_dev)
+                    av_cross_video_freq_cis = _move_to_dev(av_cross_video_freq_cis, _block_dev)
+                    av_cross_audio_freq_cis = _move_to_dev(av_cross_audio_freq_cis, _block_dev)
+                    av_ca_video_scale_shift_timestep = _move_to_dev(av_ca_video_scale_shift_timestep, _block_dev)
+                    av_ca_audio_scale_shift_timestep = _move_to_dev(av_ca_audio_scale_shift_timestep, _block_dev)
+                    av_ca_a2v_gate_noise_timestep = _move_to_dev(av_ca_a2v_gate_noise_timestep, _block_dev)
+                    av_ca_v2a_gate_noise_timestep = _move_to_dev(av_ca_v2a_gate_noise_timestep, _block_dev)
+                    self_attention_mask = _move_to_dev(self_attention_mask, _block_dev)
+                    v_prompt_timestep = _move_to_dev(v_prompt_timestep, _block_dev)
+                    a_prompt_timestep = _move_to_dev(a_prompt_timestep, _block_dev)
+                if _block_dev.type == "cuda":
+                    torch.cuda.set_device(_block_dev)
                 if ("double_block", i) in blocks_replace:
 
                     def block_wrap(args):
@@ -1021,13 +1163,22 @@ class LTXAVModel(LTXVModel):
                         a_prompt_timestep=a_prompt_timestep,
                     )
 
-            comfy.model_prefetch.prefetch_queue_pop(
-                prefetch_queue, vx.device, block, vx.dtype, core=core, enable_graph=enable_graph,
-                malloc_scope=f"block_{i}", malloc_close_scope=True,
-            )
+            if _block_dev == _orig_dev:
+                comfy.model_prefetch.prefetch_queue_pop(
+                    prefetch_queue, _orig_dev, block, vx.dtype, core=core, enable_graph=_block_graph,
+                    malloc_scope=f"block_{i}", malloc_close_scope=True,
+                )
+            else:
+                core()
+
+        if _orig_dev.type == "cuda":
+            torch.cuda.set_device(_orig_dev)
+        if vx.device != _orig_dev:
+            vx = _move_to_dev(vx, _orig_dev)
+            ax = _move_to_dev(ax, _orig_dev)
 
         comfy.model_prefetch.prefetch_queue_pop(
-            prefetch_queue, vx.device, None, malloc_scope="block"
+            prefetch_queue, _orig_dev, None, malloc_scope="block"
         )
 
         return [vx, ax]
@@ -1050,6 +1201,13 @@ class LTXAVModel(LTXVModel):
             v_embedded_timestep = v_embedded_timestep.expand()
 
         vx = super()._process_output(vx, v_embedded_timestep, keyframe_idxs, **kwargs)
+
+        if not kwargs.get("run_ax", True):
+            orig_audio_shape = kwargs.get("orig_audio_shape")
+            if orig_audio_shape is not None:
+                ax = vx.new_zeros(orig_audio_shape)
+                original_shape = kwargs.get("av_orig_shape")
+                return self.recombine_audio_and_video_latents(vx, ax, original_shape)
 
         # Process audio output
         a_scale_shift_values = (
@@ -1109,7 +1267,7 @@ class LTXAVModel(LTXVModel):
         # Call parent forward method
         device = x[0].device if isinstance(x, list) else x.device
         # The extra STG pass changes both the batch size and the block trace.
-        scope = comfy.model_prefetch.malloc_graph_scope(device) if not transformer_options.get("stg_self_attn_blocks") else nullcontext()
+        scope = comfy.model_prefetch.malloc_graph_scope(device) if (self.diffusion_graphs and not _ltx25_p2p_split_active() and not transformer_options.get("stg_self_attn_blocks")) else nullcontext()
         with scope:
             return super().forward(
                 x,

@@ -1207,6 +1207,16 @@ class GenmoMochi(BaseModel):
         return out
 
 class LTXV(BaseModel):
+    def memory_required(self, input_shape, *args, **kwargs):
+        # input_shape do latente de vídeo: [B, C=128, T, H, W]
+        if len(input_shape) >= 5:
+            tokens = input_shape[0] * input_shape[2] * input_shape[3] * input_shape[4]
+        else:
+            tokens = input_shape[0] * input_shape[1]
+        # Orçamento empírico com Sequence Chunking (MLP=2048) + FlashAttention SDPA
+        # ~72 bytes/token transitório + 800 MiB de workspaces cuBLAS/SDPA
+        return int(tokens * 72) + (800 * 1024 * 1024)
+
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.lightricks.model.LTXVModel)
 
@@ -1248,6 +1258,16 @@ class LTXV(BaseModel):
         return latent_image
 
 class LTXAV(BaseModel):
+    def memory_required(self, input_shape, *args, **kwargs):
+        # input_shape do latente de vídeo: [B, C=128, T, H, W]
+        if len(input_shape) >= 5:
+            tokens = input_shape[0] * input_shape[2] * input_shape[3] * input_shape[4]
+        else:
+            tokens = input_shape[0] * input_shape[1]
+        # Orçamento empírico com Sequence Chunking (MLP=2048) + FlashAttention SDPA
+        # ~72 bytes/token transitório + 800 MiB de workspaces cuBLAS/SDPA
+        return int(tokens * 72) + (800 * 1024 * 1024)
+
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.lightricks.av_model.LTXAVModel) #TODO
 

@@ -1009,13 +1009,36 @@ class ModelPatcher:
         return loading
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
+        import os as _os_p2p
         with self.use_ejected():
             self.unpatch_hooks()
             mem_counter = 0
+            mem_counter_peer = 0
             patch_counter = 0
             lowvram_counter = 0
             lowvram_mem_counter = 0
             loading = self._load_list()
+
+            _p2p_split = (
+                _os_p2p.environ.get("LTX25_P2P_SPLIT") == "1"
+                and torch.cuda.device_count() >= 2
+                and device_to is not None
+                and getattr(device_to, "type", None) == "cuda"
+                and "LTXAV" in type(getattr(self.model, "diffusion_model", None)).__name__
+            )
+            _p2p_split_idx = int(_os_p2p.environ.get("LTX25_P2P_SPLIT_IDX", "24")) if _p2p_split else 999999
+            _p2p_peer_dev = (
+                torch.device(f"cuda:{0 if (device_to.index or 0) == 1 else 1}")
+                if _p2p_split else None
+            )
+            _p2p_peer_budget = (
+                max(0, torch.cuda.mem_get_info(_p2p_peer_dev)[0] - int(1.0 * (1024 ** 3)))
+                if _p2p_split else 0
+            )
+            _p2p_primary_budget = (
+                lowvram_model_memory if (not _p2p_split or lowvram_model_memory > 0)
+                else max(0, torch.cuda.mem_get_info(device_to)[0] - int(1.2 * (1024 ** 3)))
+            )
 
             load_completely = []
             offloaded = []
@@ -1024,10 +1047,24 @@ class ModelPatcher:
             for i, x in enumerate(loading):
                 module_offload_mem, module_mem, n, m, params = x
 
+                mod_dev = device_to
+                if _p2p_split and "transformer_blocks." in n:
+                    try:
+                        _blk_i = int(n.split("transformer_blocks.")[1].split(".")[0])
+                        if _blk_i >= _p2p_split_idx:
+                            mod_dev = _p2p_peer_dev
+                    except (ValueError, IndexError):
+                        pass
+
                 lowvram_weight = False
 
                 potential_offload = max(offload_buffer, module_offload_mem + sum([ x1[1] for x1 in loading[i+1:i+1+comfy.model_management.NUM_STREAMS]]))
-                lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
+                if _p2p_split and mod_dev == _p2p_peer_dev:
+                    lowvram_fits = mem_counter_peer + module_mem + potential_offload < _p2p_peer_budget
+                elif _p2p_split:
+                    lowvram_fits = mem_counter + module_mem + potential_offload < _p2p_primary_budget
+                else:
+                    lowvram_fits = mem_counter + module_mem + potential_offload < lowvram_model_memory
 
                 weight_key = "{}.weight".format(n)
                 bias_key = "{}.bias".format(n)
@@ -1069,9 +1106,12 @@ class ModelPatcher:
                     if hasattr(m, "comfy_cast_weights"):
                         wipe_lowvram_weight(m)
 
-                    if full_load or lowvram_fits:
-                        mem_counter += module_mem
-                        load_completely.append((module_mem, n, m, params))
+                    if (_p2p_split and lowvram_fits) or (not _p2p_split and (full_load or lowvram_fits)):
+                        if _p2p_split and mod_dev == _p2p_peer_dev:
+                            mem_counter_peer += module_mem
+                        else:
+                            mem_counter += module_mem
+                        load_completely.append((module_mem, n, m, params, mod_dev))
                     else:
                         offload_buffer = potential_offload
 
@@ -1085,13 +1125,18 @@ class ModelPatcher:
                 if bias_key in self.weight_wrapper_patches:
                     m.bias_function.extend(self.weight_wrapper_patches[bias_key])
 
-                mem_counter += move_weight_functions(m, device_to)
+                _wf_mem = move_weight_functions(m, mod_dev)
+                if _p2p_split and mod_dev == _p2p_peer_dev:
+                    mem_counter_peer += _wf_mem
+                else:
+                    mem_counter += _wf_mem
 
-            load_completely.sort(reverse=True)
+            load_completely.sort(key=lambda t: (t[0], t[1]), reverse=True)
             for x in load_completely:
                 n = x[1]
                 m = x[2]
                 params = x[3]
+                mod_dev = x[4]
                 if hasattr(m, "comfy_patched_weights"):
                     if m.comfy_patched_weights == True:
                         continue
@@ -1101,15 +1146,26 @@ class ModelPatcher:
                         comfy.ops.disable_weight_init._zero_init_parameter(m, param)
                     key = key_param_name_to_key(n, param)
                     self.unpin_weight(key)
-                    self.patch_weight_to_device(key, device_to=device_to)
-                if comfy.model_management.is_device_cuda(device_to):
-                    torch.cuda.synchronize()
+                    self.patch_weight_to_device(key, device_to=mod_dev)
+                if comfy.model_management.is_device_cuda(mod_dev):
+                    torch.cuda.synchronize(mod_dev)
 
                 logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
                 m.comfy_patched_weights = True
 
             for x in load_completely:
-                x[2].to(device_to)
+                x[2].to(x[4])
+
+            if _p2p_split:
+                logging.info(
+                    "[LTX25_P2P_SPLIT] primary=%s (%.2f GiB) | peer=%s (%.2f GiB) | split_idx=%d | offloaded=%d",
+                    device_to,
+                    mem_counter / (1024 ** 3),
+                    _p2p_peer_dev,
+                    mem_counter_peer / (1024 ** 3),
+                    _p2p_split_idx,
+                    lowvram_counter,
+                )
 
             for x in offloaded:
                 n = x[1]
@@ -1124,9 +1180,21 @@ class ModelPatcher:
             else:
                 logging.info("loaded completely; {} {:.2f} MB loaded, full load: {}".format(usable_stat, mem_counter / (1024 * 1024), full_load))
                 self.model.model_lowvram = False
-                if full_load:
+                if full_load and not _p2p_split:
                     self.model.to(device_to)
                     mem_counter = self.model_size()
+            if _p2p_split:
+                _dm = getattr(self.model, "diffusion_model", None)
+                if _dm is not None:
+                    for _cname, _child in _dm.named_children():
+                        if _cname == "transformer_blocks":
+                            for _bi, _blk in enumerate(_child):
+                                _blk.to(_p2p_peer_dev if _bi >= _p2p_split_idx else device_to)
+                        else:
+                            _child.to(device_to)
+                for _cname, _child in self.model.named_children():
+                    if _cname != "diffusion_model":
+                        _child.to(device_to)
 
             self.model.lowvram_patch_counter += patch_counter
             self.model.device = device_to
