@@ -246,20 +246,21 @@ def sample_euler_ancestral_RF(model, x, sigmas, extra_args=None, callback=None, 
     noise_sampler = default_noise_sampler(x, seed=seed) if noise_sampler is None else noise_sampler
     s_noise = s_noise * getattr(model.inner_model.model_patcher.get_model_object('model_sampling'), "noise_scale", 1.0)
     s_in = x.new_ones([x.shape[0]])
+    sigmas_cpu = sigmas.detach().cpu().tolist()
     for i in trange(len(sigmas) - 1, disable=disable):
         denoised = model(x, sigmas[i] * s_in, **extra_args)
         # sigma_down, sigma_up = get_ancestral_step(sigmas[i], sigmas[i + 1], eta=eta)
         if callback is not None:
             callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
 
-        if sigmas[i + 1] == 0:
+        if sigmas_cpu[i + 1] == 0:
             x = denoised
         else:
             downstep_ratio = 1 + (sigmas[i + 1] / sigmas[i] - 1) * eta
             sigma_down = sigmas[i + 1] * downstep_ratio
             alpha_ip1 = 1 - sigmas[i + 1]
             alpha_down = 1 - sigma_down
-            renoise_coeff = (sigmas[i + 1]**2 - sigma_down**2 * alpha_ip1**2 / alpha_down**2)**0.5
+            renoise_coeff = (sigmas[i + 1]**2 - sigma_down**2 * alpha_ip1**2 / alpha_down**2).clamp(min=0.0)**0.5
             # Euler method
             sigma_down_i_ratio = sigma_down / sigmas[i]
             x = sigma_down_i_ratio * x + (1 - sigma_down_i_ratio) * denoised
