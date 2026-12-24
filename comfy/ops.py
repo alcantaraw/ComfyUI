@@ -1202,6 +1202,15 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     if isinstance(linear, CombinedLinear):
         return linear.linear_input_act(x, input_act, act_weight, act_eps, residual, residual_scale)
     run_every_op()
+    if (
+        not comfy.model_management.in_training
+        and not getattr(linear, "comfy_force_forward", False)
+        and not getattr(linear, "_full_precision_mm", False)
+        and hasattr(linear, "forward_input_act")
+    ):
+        out = linear.forward_input_act(x, input_act, act_weight, act_eps)
+        if out is not NotImplemented:
+            return _linear_residual(out, residual, residual_scale)
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
     # A plain dtype change would dequantize the weight, fail the fused op's
