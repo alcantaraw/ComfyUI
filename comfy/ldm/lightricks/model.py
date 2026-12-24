@@ -328,6 +328,14 @@ class FeedForward(nn.Module):
         # Dropout, so leave it to the stock path whenever it could be active.
         if comfy.model_management.in_training:
             return self.net(x)
+        chunk_size = 4608 if hasattr(self.net[2], "forward_input_act") else 2048
+        if x.dim() >= 2 and x.shape[1] > chunk_size and x.is_cuda:
+            chunks = []
+            for chunk in torch.split(x, chunk_size, dim=1):
+                proj = self.net[0].proj(chunk)
+                out = comfy.ops.linear_input_act(self.net[2], proj, "gelu_tanh")
+                chunks.append(out)
+            return torch.cat(chunks, dim=1)
         return comfy.ops.linear_input_act(self.net[2], self.net[0].proj(x), "gelu_tanh")
 
 def apply_rotary_emb(input_tensor, freqs_cis):
@@ -348,9 +356,9 @@ def apply_rotary_emb(input_tensor, freqs_cis):
             output = output.movedim(-1, -2)
         output = output.reshape(input_tensor.shape).type_as(input_tensor)
     elif split_pe:
-        output = comfy.quant_ops.ck.apply_rope_split_half1(input_tensor, rotation_matrix)
+        output = comfy.quant_ops.ck.apply_rope_split_half1_(input_tensor, rotation_matrix)
     else:
-        output = comfy.quant_ops.ck.apply_rope1(input_tensor, rotation_matrix)
+        output = comfy.quant_ops.ck.apply_rope1_(input_tensor, rotation_matrix)
     return output.reshape(original_shape)
 
 def apply_rotary_emb_qk(q, k, freqs_cis):
