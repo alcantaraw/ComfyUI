@@ -7,7 +7,7 @@ from einops import rearrange
 from typing import List, Optional, Tuple, Union
 from .conv_nd_factory import make_conv_nd, make_linear_nd
 from .causal_conv3d import CausalConv3d
-from .pixel_norm import PixelNorm
+from .pixel_norm import PixelNorm, triton_pixel_norm_enabled, triton_pixel_norm_opt
 from ..model import PixArtAlphaCombinedTimestepSizeEmbeddings
 import comfy.ops
 import comfy.model_management
@@ -539,11 +539,19 @@ class Decoder(nn.Module):
         sample = sample_ref[0]
         sample_ref[0] = None
         if idx >= len(self.up_blocks):
-            sample = self.conv_norm_out(sample)
-            if timestep_shift_scale is not None:
-                shift, scale = timestep_shift_scale
-                sample = sample * (1 + scale) + shift
-            sample = self.conv_act(sample)
+            if (
+                triton_pixel_norm_enabled()
+                and timestep_shift_scale is None
+                and isinstance(self.conv_norm_out, PixelNorm)
+                and isinstance(self.conv_act, nn.SiLU)
+            ):
+                sample = triton_pixel_norm_opt(sample, eps=self.conv_norm_out.eps, apply_silu=True)
+            else:
+                sample = self.conv_norm_out(sample)
+                if timestep_shift_scale is not None:
+                    shift, scale = timestep_shift_scale
+                    sample = sample * (1 + scale) + shift
+                sample = self.conv_act(sample)
             if ended:
                 mark_conv3d_ended(self.conv_out)
             sample = self.conv_out(sample, causal=self.causal)
@@ -1038,7 +1046,12 @@ class ResnetBlock3D(nn.Module):
         hidden_states = input_tensor
         batch_size = hidden_states.shape[0]
 
-        hidden_states = self.norm1(hidden_states)
+        _use_tri_pn = (
+            triton_pixel_norm_enabled()
+            and isinstance(self.norm1, PixelNorm)
+            and isinstance(self.norm2, PixelNorm)
+            and isinstance(self.non_linearity, nn.SiLU)
+        )
         if self.timestep_conditioning:
             assert (
                 timestep is not None
@@ -1054,10 +1067,20 @@ class ResnetBlock3D(nn.Module):
                 timestep.shape[-1],
             )
             shift1, scale1, shift2, scale2 = ada_values.unbind(dim=1)
+        else:
+            shift1 = scale1 = shift2 = scale2 = None
 
-            hidden_states = hidden_states * (1 + scale1) + shift1
-
-        hidden_states = self.non_linearity(hidden_states)
+        if _use_tri_pn and not self.timestep_conditioning:
+            hidden_states = triton_pixel_norm_opt(hidden_states, eps=self.norm1.eps, apply_silu=True)
+        elif _use_tri_pn and self.timestep_conditioning and scale1.numel() == hidden_states.shape[1]:
+            hidden_states = triton_pixel_norm_opt(
+                hidden_states, eps=self.norm1.eps, apply_silu=True, scale=scale1.view(-1), shift=shift1.view(-1)
+            )
+        else:
+            hidden_states = self.norm1(hidden_states)
+            if self.timestep_conditioning:
+                hidden_states = hidden_states * (1 + scale1) + shift1
+            hidden_states = self.non_linearity(hidden_states)
 
         hidden_states = self.conv1(hidden_states, causal=causal)
 
@@ -1066,12 +1089,17 @@ class ResnetBlock3D(nn.Module):
                 hidden_states, self.per_channel_scale1.to(device=hidden_states.device, dtype=hidden_states.dtype)
             )
 
-        hidden_states = self.norm2(hidden_states)
-
-        if self.timestep_conditioning:
-            hidden_states = hidden_states * (1 + scale2) + shift2
-
-        hidden_states = self.non_linearity(hidden_states)
+        if _use_tri_pn and not self.timestep_conditioning:
+            hidden_states = triton_pixel_norm_opt(hidden_states, eps=self.norm2.eps, apply_silu=True, out=hidden_states)
+        elif _use_tri_pn and self.timestep_conditioning and scale2.numel() == hidden_states.shape[1]:
+            hidden_states = triton_pixel_norm_opt(
+                hidden_states, eps=self.norm2.eps, apply_silu=True, scale=scale2.view(-1), shift=shift2.view(-1), out=hidden_states
+            )
+        else:
+            hidden_states = self.norm2(hidden_states)
+            if self.timestep_conditioning:
+                hidden_states = hidden_states * (1 + scale2) + shift2
+            hidden_states = self.non_linearity(hidden_states)
 
         hidden_states = self.dropout(hidden_states)
 

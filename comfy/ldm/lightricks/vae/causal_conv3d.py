@@ -89,6 +89,8 @@ class CausalConv3d(nn.Module):
         elif is_end:
             self.temporal_cache_state[tid] = (None, True)
 
+        if x.is_cuda and x.dim() == 5:
+            x = x.contiguous(memory_format=torch.channels_last_3d)
         return self.conv(x) if x.shape[2] >= self.time_kernel_size else self._empty_output(x)
 
     @property
