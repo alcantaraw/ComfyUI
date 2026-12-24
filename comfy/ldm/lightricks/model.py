@@ -328,6 +328,14 @@ class FeedForward(nn.Module):
         # Dropout, so leave it to the stock path whenever it could be active.
         if comfy.model_management.in_training:
             return self.net(x)
+        chunk_size = 4608 if hasattr(self.net[2], "forward_input_act") else 2048
+        if x.dim() >= 2 and x.shape[1] > chunk_size and x.is_cuda:
+            chunks = []
+            for chunk in torch.split(x, chunk_size, dim=1):
+                proj = self.net[0].proj(chunk)
+                out = comfy.ops.linear_input_act(self.net[2], proj, "gelu_tanh")
+                chunks.append(out)
+            return torch.cat(chunks, dim=1)
         return comfy.ops.linear_input_act(self.net[2], self.net[0].proj(x), "gelu_tanh")
 
 def apply_rotary_emb(input_tensor, freqs_cis):
@@ -348,9 +356,9 @@ def apply_rotary_emb(input_tensor, freqs_cis):
             output = output.movedim(-1, -2)
         output = output.reshape(input_tensor.shape).type_as(input_tensor)
     elif split_pe:
-        output = comfy.quant_ops.ck.apply_rope_split_half1(input_tensor, rotation_matrix)
+        output = comfy.quant_ops.ck.apply_rope_split_half1_(input_tensor, rotation_matrix)
     else:
-        output = comfy.quant_ops.ck.apply_rope1(input_tensor, rotation_matrix)
+        output = comfy.quant_ops.ck.apply_rope1_(input_tensor, rotation_matrix)
     return output.reshape(original_shape)
 
 def apply_rotary_emb_qk(q, k, freqs_cis):
@@ -363,9 +371,9 @@ def apply_rotary_emb_qk(q, k, freqs_cis):
     q = q.reshape(q.shape[0], q.shape[1], rotation_matrix.shape[2], -1)
     k = k.reshape(k.shape[0], k.shape[1], rotation_matrix.shape[2], -1)
     if split_pe:
-        q, k = comfy.quant_ops.ck.apply_rope_split_half(q, k, rotation_matrix)
+        q, k = comfy.quant_ops.ck.apply_rope_split_half_(q, k, rotation_matrix)
     else:
-        q, k = comfy.quant_ops.ck.apply_rope(q, k, rotation_matrix)
+        q, k = comfy.quant_ops.ck.apply_rope_(q, k, rotation_matrix)
     return q.reshape(q_shape), k.reshape(k_shape)
 
 
@@ -466,15 +474,34 @@ class CrossAttention(nn.Module):
 
     def forward(self, x, context=None, mask=None, pe=None, k_pe=None, transformer_options={}):
         self_attn = context is None
-        q = self.to_q(x)
-        context = x if context is None else context
-        k = self.to_k(context)
-        v = self.to_v(context)
+        stg_skip = bool(self_attn and transformer_options.get("stg_skip_self_attn", False))
+        gate_logits = self.to_gate_logits(x) if (self.to_gate_logits is not None and not stg_skip) else None
+        shared_w4a8 = getattr(torch, "_ltx_w4a8_shared_linear", None)
+        if self_attn:
+            qkv = shared_w4a8(x, (self.to_q, self.to_k, self.to_v)) if shared_w4a8 is not None else None
+            if qkv is not None:
+                q, k, v = qkv
+                del qkv
+            else:
+                q = self.to_q(x)
+                k = self.to_k(x)
+                v = self.to_v(x)
+        else:
+            q = self.to_q(x)
+            kv = shared_w4a8(context, (self.to_k, self.to_v)) if shared_w4a8 is not None else None
+            if kv is not None:
+                k, v = kv
+                del kv
+            else:
+                k = self.to_k(context)
+                v = self.to_v(context)
+        del x, context
 
         # Spatio-Temporal Guidance (STG) perturbation: for the flagged self-attention
         # layers, the attention degrades to a passthrough of the value projection (out = V).
-        if self_attn and transformer_options.get("stg_skip_self_attn", False):
+        if stg_skip:
             out = v
+            del q, k
         else:
             q = self.q_norm(q)
             k = self.k_norm(k)
@@ -482,24 +509,44 @@ class CrossAttention(nn.Module):
             # These norms span all heads, so the per-head RMS+RoPE kernel is not equivalent.
             if pe is not None:
                 if k_pe is None and q.shape == k.shape:
-                    q, k = apply_rotary_emb_qk(q, k, pe)
+                    if not comfy.model_management.in_training and q.is_contiguous() and k.is_contiguous():
+                        rotation_matrix, split_pe = pe
+                        q_v = q.reshape(q.shape[0], q.shape[1], rotation_matrix.shape[2], -1)
+                        k_v = k.reshape(k.shape[0], k.shape[1], rotation_matrix.shape[2], -1)
+                        if q_v.data_ptr() == q.data_ptr() and k_v.data_ptr() == k.data_ptr():
+                            if split_pe:
+                                comfy.quant_ops.ck.apply_rope_split_half_(q_v, k_v, rotation_matrix)
+                            else:
+                                comfy.quant_ops.ck.apply_rope_(q_v, k_v, rotation_matrix)
+                        else:
+                            q, k = apply_rotary_emb_qk(q, k, pe)
+                        del q_v, k_v
+                    else:
+                        q, k = apply_rotary_emb_qk(q, k, pe)
                 else:
                     q = apply_rotary_emb(q, pe)
                     k = apply_rotary_emb(k, pe if k_pe is None else k_pe)
 
             if isinstance(mask, GuideAttentionMask):
                 out = _attention_with_guide_mask(q, k, v, self.heads, mask, attn_precision=self.attn_precision, transformer_options=transformer_options, preferred_attention=self.comfy_attention)
+                del q, k, v
             else:
-                q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
-                out = comfy.ldm.modules.attention.optimized_attention(q, k, v, self.heads, mask=mask, attn_precision=self.attn_precision, transformer_options=transformer_options, preferred_attention=self.comfy_attention)
+                q_c, k_c, v_c = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+                del q, k, v
+                out = comfy.ldm.modules.attention.optimized_attention(q_c, k_c, v_c, self.heads, mask=mask, attn_precision=self.attn_precision, transformer_options=transformer_options, preferred_attention=self.comfy_attention)
+                del q_c, k_c, v_c
 
         # Apply per-head gating if enabled
-        if self.to_gate_logits is not None:
-            gate_logits = self.to_gate_logits(x)  # (B, T, H)
+        if gate_logits is not None:
             b, t, _ = out.shape
             out = out.view(b, t, self.heads, self.dim_head)
             gates = 2.0 * torch.sigmoid(gate_logits)  # zero-init -> identity
-            out = out * gates.unsqueeze(-1)
+            del gate_logits
+            if not comfy.model_management.in_training:
+                out = out.mul_(gates.unsqueeze(-1))
+            else:
+                out = out * gates.unsqueeze(-1)
+            del gates
             out = out.view(b, t, self.heads * self.dim_head)
 
         return self.to_out(out)

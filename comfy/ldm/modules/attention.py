@@ -1,4 +1,5 @@
 import math
+import os
 import sys
 import inspect
 import json
@@ -55,6 +56,7 @@ except ImportError:
         exit(-1)
 
 COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE = comfy_kitchen.int8_attention_is_available()
+COMFY_KITCHEN_SOL_ATTN_IS_AVAILABLE = getattr(comfy_kitchen, 'sol_attn_is_available', lambda: False)()
 
 REGISTERED_ATTENTION_FUNCTIONS = {}
 def register_attention_function(name: str, func: Callable):
@@ -502,9 +504,9 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
             break
         except Exception as e:
             model_management.raise_non_oom(e)
-            if first_op_done == False:
+            if not first_op_done:
                 model_management.soft_empty_cache(True)
-                if cleared_cache == False:
+                if not cleared_cache:
                     cleared_cache = True
                     logging.warning("out of memory error, emptying cache and trying again")
                     continue
@@ -536,7 +538,7 @@ try:
     x_vers = xformers.__version__
     # XFormers bug confirmed on all versions from 0.0.21 to 0.0.26 (q with bs bigger than 65535 gives CUDA error)
     BROKEN_XFORMERS = x_vers.startswith("0.0.2") and not x_vers.startswith("0.0.20")
-except:
+except Exception:
     pass
 
 @wrap_attn
@@ -730,10 +732,103 @@ def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, 
     return out.reshape(b, -1, heads * dim_head)
 
 
+def _get_ltx_sol_attn_tau():
+    val = os.environ.get("LTX_SOL_ATTN_TAU", "").strip()
+    if not val and os.path.exists("/tmp/ltx_sol_attn_tau.txt"):
+        try:
+            with open("/tmp/ltx_sol_attn_tau.txt", "r", encoding="utf-8") as f:
+                val = f.read().strip()
+        except OSError:
+            val = ""
+    if not val:
+        return 1.0
+    if val.lower() in ("0", "off", "false", "none"):
+        return None
+    try:
+        t = float(val)
+        return t if t > 0.0 else None
+    except ValueError:
+        return 1.0
+
+
+def _get_ltx_hybrid_attn_mode() -> str:
+    val = os.environ.get("LTX_HYBRID_ATTN", "").strip()
+    if not val and os.path.exists("/tmp/ltx_hybrid_attn.txt"):
+        try:
+            with open("/tmp/ltx_hybrid_attn.txt", "r", encoding="utf-8") as f:
+                val = f.read().strip()
+        except OSError:
+            val = ""
+    return val if val in ("0", "sdpa", "1") else "1"
+
+
 @wrap_attn
 def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
     if kwargs.get("low_precision_attention", True) is False or (mask is not None and not SAGE_ATTENTION_SUPPORTS_MASK):
         return attention_pytorch(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+
+    hybrid_mode = _get_ltx_hybrid_attn_mode()
+    if hybrid_mode != "0" and q.is_cuda:
+        nq = q.shape[-2]
+        nk = k.shape[-2]
+        if nq != nk or nq <= 1024:
+            return attention_pytorch(
+                q,
+                k,
+                v,
+                heads,
+                mask=mask,
+                attn_precision=attn_precision,
+                skip_reshape=skip_reshape,
+                skip_output_reshape=skip_output_reshape,
+                **kwargs,
+            )
+        sol_tau = _get_ltx_sol_attn_tau()
+        if (
+            hybrid_mode == "1"
+            and sol_tau is not None
+            and nq > 12000
+            and mask is None
+            and not kwargs.get("enable_gqa", False)
+            and COMFY_KITCHEN_SOL_ATTN_IS_AVAILABLE
+            and q.dtype in (torch.float16, torch.bfloat16)
+        ):
+            try:
+                return attention_comfy_kitchen_sol(
+                    q,
+                    k,
+                    v,
+                    heads,
+                    mask=None,
+                    attn_precision=attn_precision,
+                    skip_reshape=skip_reshape,
+                    skip_output_reshape=skip_output_reshape,
+                    tau=sol_tau,
+                    **kwargs,
+                )
+            except Exception as e:
+                logging.warning("Hybrid sol_attn fallback to int8/sage: %s", e)
+        if (
+            hybrid_mode == "1"
+            and mask is None
+            and not kwargs.get("enable_gqa", False)
+            and COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE
+            and q.dtype in (torch.float16, torch.bfloat16)
+        ):
+            try:
+                return attention_comfy_kitchen_int8(
+                    q,
+                    k,
+                    v,
+                    heads,
+                    mask=None,
+                    attn_precision=attn_precision,
+                    skip_reshape=skip_reshape,
+                    skip_output_reshape=skip_output_reshape,
+                    **kwargs,
+                )
+            except Exception as e:
+                logging.warning("Hybrid CK int8 attention fallback to sage: %s", e)
 
     exception_fallback = False
     if skip_reshape:
@@ -755,7 +850,7 @@ def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=
         if mask.ndim == 3:
             mask = mask.unsqueeze(1)
 
-    sage_kwargs = {"is_causal": False, "tensor_layout": tensor_layout, "sm_scale": kwargs.get("scale", None), "smooth_k": False}
+    sage_kwargs = {"is_causal": False, "tensor_layout": tensor_layout, "sm_scale": kwargs.get("scale", None), "smooth_k": True}
     if mask is not None:
         sage_kwargs["attn_mask"] = mask
 
