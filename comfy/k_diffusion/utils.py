@@ -297,17 +297,31 @@ class CSVLogger:
 
 @contextmanager
 def tf32_mode(cudnn=None, matmul=None):
-    """A context manager that sets whether TF32 is allowed on cuDNN or matmul."""
-    cudnn_old = torch.backends.cudnn.allow_tf32
-    matmul_old = torch.backends.cuda.matmul.allow_tf32
+    """A context manager that sets whether TF32 is allowed on cuDNN or matmul (PyTorch 2.15+ safe)."""
+    has_fp32_prec = hasattr(torch.backends.cuda.matmul, "fp32_precision")
+    cudnn_has_fp32 = hasattr(torch.backends.cudnn, "conv") and hasattr(torch.backends.cudnn.conv, "fp32_precision")
+    cudnn_old = torch.backends.cudnn.conv.fp32_precision if cudnn_has_fp32 else torch.backends.cudnn.allow_tf32
+    matmul_old = torch.backends.cuda.matmul.fp32_precision if has_fp32_prec else torch.backends.cuda.matmul.allow_tf32
     try:
         if cudnn is not None:
-            torch.backends.cudnn.allow_tf32 = cudnn
+            if cudnn_has_fp32:
+                torch.backends.cudnn.conv.fp32_precision = "tf32" if cudnn else "ieee"
+            else:
+                torch.backends.cudnn.allow_tf32 = cudnn
         if matmul is not None:
-            torch.backends.cuda.matmul.allow_tf32 = matmul
+            if has_fp32_prec:
+                torch.backends.cuda.matmul.fp32_precision = "tf32" if matmul else "ieee"
+            else:
+                torch.backends.cuda.matmul.allow_tf32 = matmul
         yield
     finally:
         if cudnn is not None:
-            torch.backends.cudnn.allow_tf32 = cudnn_old
+            if cudnn_has_fp32:
+                torch.backends.cudnn.conv.fp32_precision = cudnn_old
+            else:
+                torch.backends.cudnn.allow_tf32 = cudnn_old
         if matmul is not None:
-            torch.backends.cuda.matmul.allow_tf32 = matmul_old
+            if has_fp32_prec:
+                torch.backends.cuda.matmul.fp32_precision = matmul_old
+            else:
+                torch.backends.cuda.matmul.allow_tf32 = matmul_old

@@ -24,8 +24,19 @@ import logging
 import psutil
 
 
+try:
+    import av
+    av.codec.Codec("hevc_nvenc", "w")
+    _DEFAULT_H264_ENCODER = "hevc_nvenc"
+except Exception:
+    try:
+        av.codec.Codec("h264_nvenc", "w")
+        _DEFAULT_H264_ENCODER = "h264_nvenc"
+    except Exception:
+        _DEFAULT_H264_ENCODER = "h264"
+
 VIDEO_ENCODERS = {
-    VideoCodec.H264: "h264",
+    VideoCodec.H264: _DEFAULT_H264_ENCODER,
     VideoCodec.AV1: "libsvtav1",
     VideoCodec.PRORES: "prores_ks",
 }
@@ -339,6 +350,11 @@ def video_encoder_options(
     if crf is None:
         crf = 24 if codec == VideoCodec.AV1 else 18
     options = {}
+    enc_name = VIDEO_ENCODERS.get(codec, "")
+    if "nvenc" in enc_name:
+        options["preset"] = preset if (preset and preset.startswith("p")) else "p4"
+        options["cq"] = str(crf)
+        return options
     if preset is not None and codec == VideoCodec.H264:
         options["preset"] = preset
     if codec == VideoCodec.AV1 and crf == 0:
@@ -1422,8 +1438,11 @@ class VideoFromComponents(VideoInput):
         self.__chroma_subsampling = chroma_subsampling
 
     def get_components(self) -> VideoComponents:
+        imgs = self.__components.images
+        if imgs is not None and imgs.dtype == torch.uint8:
+            imgs = imgs.float() / 255.0
         return VideoComponents(
-            images=self.__components.images,
+            images=imgs,
             audio=self.__components.audio,
             frame_rate=self.__components.frame_rate,
             metadata=self.__components.metadata,
@@ -1497,17 +1516,36 @@ class VideoFromComponents(VideoInput):
                 if audio_sample_rate != source_audio_sample_rate:
                     audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
 
+            imgs = self.__components.images
+            u8_np = (
+                imgs[..., :3].contiguous().numpy()
+                if (imgs.dtype == torch.uint8 and not high_bit_depth and not save_alpha)
+                else None
+            )
+
             # Encode video
-            for i, frame in enumerate(self.__components.images):
-                if save_alpha and self.__components.alpha is not None:
-                    frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
-                elif not save_alpha:
-                    frame = frame[..., :3]
-                if high_bit_depth:
+            for i in range(imgs.shape[0]):
+                if u8_np is not None:
+                    frame = av.VideoFrame.from_ndarray(u8_np[i], format="rgb24")
+                elif high_bit_depth:
+                    frame = imgs[i]
+                    if frame.dtype == torch.uint8:
+                        frame = frame.float() / 255.0
+                    if save_alpha and self.__components.alpha is not None:
+                        frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
+                    elif not save_alpha:
+                        frame = frame[..., :3]
                     # Keep 16-bit precision until conversion to the encoder's pixel format.
                     img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)
                     frame = av.VideoFrame.from_ndarray(img, format="rgba64le" if save_alpha else "rgb48le")
                 else:
+                    frame = imgs[i]
+                    if frame.dtype == torch.uint8:
+                        frame = frame.float() / 255.0
+                    if save_alpha and self.__components.alpha is not None:
+                        frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
+                    elif not save_alpha:
+                        frame = frame[..., :3]
                     img = (frame * 255).clamp(0, 255).byte().cpu().numpy()
                     frame = av.VideoFrame.from_ndarray(img, format='rgba' if save_alpha else 'rgb24')
                 dst_colorspace = None
